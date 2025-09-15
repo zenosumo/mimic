@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Minimal, fast TTS wrapper for Mimic3.
+# Default voice en_US/vctk_low, quiet by default (only verbose shows logs).
+# Usage:
+#   speak "some text"
+#   echo "text" | speak
+#   speak -v en_US/ljspeech_low "alt voice"
+#   speak -o out.wav "save to file"
+#   speak --verbose "see logs"
+set -euo pipefail
+
+VOICE="en_US/vctk_low"
+OUTFILE=""
+VERBOSE=0
+TEXT=""
+
+# --- flag parsing (short and long) ---
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -v|--voice)
+      [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 2; }
+      VOICE="$2"
+      shift 2
+      ;;
+    -o|--out|--outfile)
+      [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 2; }
+      OUTFILE="$2"
+      shift 2
+      ;;
+    --verbose|-V)
+      VERBOSE=1
+      shift
+      ;;
+    -h|--help)
+      cat <<EOF
+Usage: $(basename "$0") [--verbose] [-v VOICE] [-o FILE.wav] "text" | echo "text" | $(basename "$0")
+Defaults: VOICE=$VOICE, quiet mode (no logs).
+EOF
+      exit 0
+      ;;
+    --) shift; break;;
+    -*)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+    *)
+      # first non-flag = text (remaining tokens kept verbatim)
+      TEXT="$*"
+      break
+      ;;
+  esac
+done
+
+# If no positional text, read from stdin (if any)
+if [[ -z "${TEXT}" ]]; then
+  if [ -t 0 ]; then
+    echo "No input text. Pass text as an argument or via stdin." >&2
+    exit 2
+  else
+    TEXT="$(cat -)"
+  fi
+fi
+
+# Pick a player (macOS: afplay; Linux: aplay/paplay/ffplay/play). No player if OUTFILE set.
+choose_player() {
+  if [[ -n "$OUTFILE" ]]; then
+    echo "" ; return
+  fi
+  if command -v afplay >/dev/null 2>&1; then echo "afplay"; return; fi
+  if command -v aplay  >/dev/null 2>&1; then echo "aplay";  return; fi
+  if command -v paplay >/dev/null 2>&1; then echo "paplay"; return; fi
+  if command -v ffplay >/dev/null 2>&1; then echo "ffplay -autoexit -nodisp"; return; fi
+  if command -v play   >/dev/null 2>&1; then echo "play -q"; return; fi
+  echo ""  # no player available
+}
+
+PLAYER="$(choose_player)"
+
+# Resolve mimic3 CLI
+resolve_mimic3() {
+  if command -v mimic3 >/dev/null 2>&1; then
+    echo "mimic3"
+  elif command -v python >/dev/null 2>&1 && python -c "import mimic3_tts" >/dev/null 2>&1; then
+    echo "python -m mimic3_tts"
+  else
+    # last-ditch: try venv path the user showed
+    if [[ -x "$HOME/mimic3-env/bin/mimic3" ]]; then
+      echo "$HOME/mimic3-env/bin/mimic3"
+    else
+      echo ""
+    fi
+  fi
+}
+
+MIMIC3_BIN="$(resolve_mimic3)"
+if [[ -z "$MIMIC3_BIN" ]]; then
+  echo "mimic3 not found. Ensure it's in PATH or installed (pip install mimic3-tts)." >&2
+  exit 127
+fi
+
+# Quiet by default: suppress Python warnings + INFO unless verbose
+if [[ $VERBOSE -eq 0 ]]; then
+  export PYTHONWARNINGS="ignore"
+  # Reduce chatter from torch/numba/etc, if present
+  export TF_CPP_MIN_LOG_LEVEL=3
+  export NUMBA_DISABLE_JIT=1
+fi
+
+# Generate wav to temp file to avoid pipe seeking issues
+TMP="$(mktemp -t speak-XXXXXX).wav"
+cleanup() { rm -f "$TMP"; }
+trap cleanup EXIT
+
+# Build Mimic3 command
+CMD=($MIMIC3_BIN --voice "$VOICE" "$TEXT")
+
+if [[ $VERBOSE -eq 0 ]]; then
+  # Silence stderr; keep stdout (audio) flowing to file
+  "${CMD[@]}" 2>/dev/null > "$TMP"
+else
+  "${CMD[@]}" > "$TMP"
+fi
+
+# Save or play
+if [[ -n "$OUTFILE" ]]; then
+  mv "$TMP" "$OUTFILE"
+  trap - EXIT
+  echo "Saved: $OUTFILE"
+else
+  if [[ -n "$PLAYER" ]]; then
+    # shellcheck disable=SC2086
+    $PLAYER "$TMP"
+  else
+    echo "No audio player found; wav is at: $TMP" >&2
+    trap - EXIT
+    echo "$TMP"
+  fi
+fi
